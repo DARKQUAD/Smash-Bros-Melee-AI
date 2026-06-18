@@ -1,0 +1,1597 @@
+# 🎮 Architecture Technique — Agent IA Super Smash Bros. Melee Compétitif
+
+> **Objectif** : Battre un joueur humain intermédiaire-avancé en < 50 000 parties  
+> **Personnage cible** : Fox McCloud (remplacer par le personnage souhaité)  
+> **Stack** : Dolphin Emulator + Slippi · PyTorch · Python 3.11+
+
+---
+
+## Table des Matières
+
+1. [Vue d'Ensemble de l'Architecture](#1-vue-densemble)
+2. [Espace d'Observation & d'Action](#2-espaces-obs-action)
+3. [Phase 1 — Apprentissage par Imitation](#3-phase-1-imitation)
+4. [Phase 2 — Apprentissage par Renforcement](#4-phase-2-rl)
+5. [Phase 3 — Meta-Learning & Contre-Adaptation](#5-phase-3-meta)
+6. [Les 4 Modes de Jeu](#6-modes-de-jeu)
+7. [Gestionnaire de Sessions Temps Réel](#7-session-manager)
+8. [Base de Données des Profils Joueurs](#8-player-profiles)
+9. [Pipeline d'Entraînement Complet](#9-pipeline)
+10. [Références de Recherche](#10-references)
+
+---
+
+## 1. Vue d'Ensemble de l'Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────────┐
+│                        MELEE AI SYSTEM                              │
+│                                                                     │
+│  ┌──────────────┐    ┌──────────────┐    ┌──────────────────────┐  │
+│  │  Dolphin /   │───▶│  GameState   │───▶│   Session Manager    │  │
+│  │  Slippi API  │    │  Extractor   │    │  (Mode Detector)     │  │
+│  └──────────────┘    └──────────────┘    └──────────┬───────────┘  │
+│                                                      │              │
+│              ┌───────────────────────────────────────┤              │
+│              │               MODE ROUTER             │              │
+│              │                                       │              │
+│     ┌────────▼──────┐  ┌──────────────┐  ┌──────────▼──────────┐  │
+│     │  MODE 1       │  │  MODE 2      │  │  MODE 3 / 4         │  │
+│     │  Human vs AI  │  │  AI vs AI    │  │  HH Observer /      │  │
+│     │               │  │  Self-Play   │  │  Mixed Training     │  │
+│     └────────┬──────┘  └──────┬───────┘  └──────────┬──────────┘  │
+│              └────────────────┴──────────────────────┘             │
+│                                        │                            │
+│                               ┌────────▼────────┐                  │
+│                               │   CORE AGENT    │                  │
+│                               │                 │                  │
+│                               │  ┌───────────┐  │                  │
+│                               │  │ Perception│  │                  │
+│                               │  │  Module   │  │                  │
+│                               │  │ CNN+LSTM  │  │                  │
+│                               │  └─────┬─────┘  │                  │
+│                               │        │         │                  │
+│                               │  ┌─────▼─────┐  │                  │
+│                               │  │  Policy   │  │                  │
+│                               │  │  Network  │  │                  │
+│                               │  │  (Actor)  │  │                  │
+│                               │  └─────┬─────┘  │                  │
+│                               │        │         │                  │
+│                               │  ┌─────▼─────┐  │                  │
+│                               │  │  Value    │  │                  │
+│                               │  │  Network  │  │                  │
+│                               │  │ (Critic)  │  │                  │
+│                               │  └───────────┘  │                  │
+│                               │                 │                  │
+│                               │  ┌───────────┐  │                  │
+│                               │  │ Opponent  │  │                  │
+│                               │  │  Model    │  │                  │
+│                               │  │ (Meta-RL) │  │                  │
+│                               │  └───────────┘  │                  │
+│                               └────────┬────────┘                  │
+│                                        │                            │
+│              ┌─────────────────────────┘                           │
+│              │                                                      │
+│   ┌──────────▼──────────────────────────────────────────────────┐  │
+│   │                    STORAGE LAYER                             │  │
+│   │  ┌─────────────┐  ┌──────────────┐  ┌───────────────────┐  │  │
+│   │  │ Player      │  │  Replay      │  │   Model           │  │  │
+│   │  │ Profile DB  │  │  Buffer      │  │   Checkpoints     │  │  │
+│   │  │ (SQLite)    │  │  (Redis/RAM) │  │   (PyTorch)       │  │  │
+│   │  └─────────────┘  └──────────────┘  └───────────────────┘  │  │
+│   └─────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Espaces d'Observation & d'Action
+
+### 2.1 Espace d'Observation (Vecteur de 118 dimensions)
+
+```python
+# observation_space.py
+
+OBSERVATION_SPACE = {
+    # === AGENT (notre personnage) ===
+    "agent": {
+        "position":        (x: float, y: float),      # [-224, 224], [-140, 200]
+        "velocity":        (vx: float, vy: float),    # vitesse instantanée
+        "stock_count":     int,                        # [0, 4]
+        "damage_pct":      float,                      # [0, 999]
+        "facing":          int,                        # {-1, 1}
+        "action_state":    int,                        # ~400 états SSBM possibles
+        "action_frame":    int,                        # frame dans l'animation
+        "jumps_left":      int,                        # {0, 1, 2}
+        "shield_strength": float,                      # [0, 60]
+        "on_ground":       bool,
+        "is_invincible":   bool,
+        "hitlag_frames":   int,
+        "hitstun_frames":  int,
+        "l_cancel_window": bool,                       # true si dans la fenêtre
+    },
+    
+    # === ADVERSAIRE ===
+    "opponent": {
+        # Mêmes champs que agent
+        ...
+    },
+    
+    # === ÉTAT DU STAGE ===
+    "stage": {
+        "id":               int,                       # Battlefield, FD, YS, PS, DL
+        "platforms":        List[Tuple[x1,x2,y]],     # positions plateformes
+        "blast_zones":      (left, right, top, bottom),
+        "edge_positions":   (left_x, right_x, y),
+    },
+    
+    # === HISTORIQUE (fenêtre temporelle) ===
+    "history": {
+        "last_8_actions":  List[int],                  # actions des 8 dernières frames
+        "last_8_obs":      List[obs],                  # états des 8 dernières frames
+    },
+    
+    # === CONTEXTE DE MATCH ===
+    "match_context": {
+        "timer":           float,                      # [0, 480]
+        "stage_stocks":    (int, int),                 # stocks restants chaque side
+    }
+}
+
+# Dimension totale après encodage one-hot des action_states :
+# ~118 valeurs continues + 400 one-hot = ~520 dims par frame
+# Avec historique 8 frames : 520 × 8 = 4,160 dims (encodage LSTM)
+```
+
+### 2.2 Espace d'Action
+
+```python
+# action_space.py
+
+class MeleeActionSpace:
+    """
+    Melee utilise des inputs analogiques → espace hybride discret/continu.
+    On discrétise pour éviter l'explosion combinatoire.
+    """
+    
+    # Stick principal : 19 directions discrètes (octogonale + neutre)
+    STICK_DIRECTIONS = [
+        "NEUTRAL",
+        "UP", "DOWN", "LEFT", "RIGHT",
+        "UP_LEFT", "UP_RIGHT", "DOWN_LEFT", "DOWN_RIGHT",
+        # Positions de bord de gate (wavedash, ASDI)
+        "HARD_LEFT", "HARD_RIGHT", "HARD_UP", "HARD_DOWN",
+        "HARD_UP_LEFT", "HARD_UP_RIGHT",
+        "HARD_DOWN_LEFT", "HARD_DOWN_RIGHT",
+        "SLIGHT_DOWN_LEFT", "SLIGHT_DOWN_RIGHT",  # pour wavedash
+    ]  # 19 valeurs
+    
+    # C-stick : 5 directions (smash attacks, aerial DI)
+    CSTICK = ["NEUTRAL", "UP", "DOWN", "LEFT", "RIGHT"]  # 5 valeurs
+    
+    # Boutons digitaux
+    BUTTONS = {
+        "A": bool,    # attaque normale / aerial
+        "B": bool,    # attaque spéciale
+        "X/Y": bool,  # saut
+        "Z": bool,    # grab / z-cancel
+        "L": bool,    # shield / L-cancel / wavedash
+        "R": bool,    # shield / tech
+    }
+    
+    # Actions composées pré-définies (macros techniques)
+    MACRO_ACTIONS = [
+        "WAVEDASH_LEFT",       # sauter + L-cancel en diagonale
+        "WAVEDASH_RIGHT",
+        "L_CANCEL",            # presser L/R dans les 7 frames d'atterrissage
+        "TECH_IN_PLACE",
+        "TECH_LEFT",
+        "TECH_RIGHT",
+        "ROLL_LEFT",
+        "ROLL_RIGHT",
+        "SHINE",               # Fox/Falco B bas
+        "NAIR",                # aerial neutre
+        "BAIR",                # back aerial
+        "UAIR",                # up aerial
+        "DAIR",                # down aerial
+        "FAIR",                # forward aerial
+        "SHORT_HOP",           # saut bas précis
+        "FULL_HOP",
+        "DASH_DANCE",          # alternance gauche/droite rapide
+        "GRAB",
+        "SHIELD",
+        "SPOT_DODGE",
+    ]
+    
+    # Taille totale de l'espace d'action
+    TOTAL_ACTIONS = 19 + 5 + 6 + len(MACRO_ACTIONS)  # ~50 actions
+```
+
+---
+
+## 3. Phase 1 — Apprentissage par Imitation
+
+### 3.1 Collecte & Prétraitement des Données
+
+```
+PIPELINE DE DONNÉES D'IMITATION
+═══════════════════════════════
+
+Source 1: Replays Slippi Online
+  ├── Téléchargement via slippi.gg API (ranked replays)
+  ├── Filtrage : ELO > 1600, personnage cible uniquement
+  └── Volume cible : 500,000+ replays
+
+Source 2: MODE 3 (Observation H vs H en direct)
+  ├── Capture en temps réel via Dolphin memory hook
+  ├── Annotation automatique des patterns
+  └── Enrichissement continu de la base
+
+Source 3: Replays de tournois (VODs → frame data)
+  └── Via libmelee frame parser
+
+PRÉTRAITEMENT:
+  ┌──────────────────────────────────────────────┐
+  │  Replay brut (.slp)                          │
+  │       ↓                                      │
+  │  libmelee parser → GameState par frame       │
+  │       ↓                                      │
+  │  Normalisation des valeurs continues          │
+  │  One-hot encoding des action states          │
+  │       ↓                                      │
+  │  Filtrage des frames "intéressantes"         │
+  │  (suppression des frames idle)               │
+  │       ↓                                      │
+  │  Alignement input → état suivant (delay 1f)  │
+  │       ↓                                      │
+  │  Séquences de 64 frames + labels actions     │
+  └──────────────────────────────────────────────┘
+```
+
+```python
+# data_pipeline.py
+
+import melee  # libmelee
+
+class MeleeDataProcessor:
+    def process_replay(self, slp_path: str) -> List[Tuple[obs, action]]:
+        console = melee.Console(path=slp_path, is_dolphin=False)
+        gamestate = console.step()
+        
+        dataset = []
+        obs_buffer = deque(maxlen=8)  # fenêtre temporelle
+        
+        while gamestate:
+            obs = self._extract_observation(gamestate)
+            obs_buffer.append(obs)
+            
+            if len(obs_buffer) == 8:
+                # Action effectuée par le joueur expert
+                action = self._extract_action(
+                    gamestate.players[PORT_EXPERT]
+                )
+                
+                # Filtrer les frames non-informationnelles
+                if self._is_interesting_frame(gamestate, action):
+                    stacked_obs = np.stack(obs_buffer, axis=0)
+                    dataset.append((stacked_obs, action))
+            
+            gamestate = console.step()
+        
+        return dataset
+    
+    def _is_interesting_frame(self, gs, action) -> bool:
+        """Garder seulement les frames avec des décisions actives."""
+        p = gs.players[PORT_EXPERT]
+        return (
+            p.action not in IDLE_STATES and
+            action != ACTION_NONE
+        )
+    
+    def _extract_action(self, player) -> int:
+        """Mappe les inputs manette vers l'espace d'action discret."""
+        stick = player.controller_state.main_stick
+        buttons = player.controller_state.button
+        return ActionMapper.discretize(stick, buttons)
+```
+
+### 3.2 Architecture du Réseau de Neurones (BC + GAIL)
+
+```
+ARCHITECTURE RÉSEAU — PERCEPTION + POLICY
+══════════════════════════════════════════
+
+INPUT: Séquence de 8 frames [8 × 520 dims]
+         │
+         ▼
+┌─────────────────────────────────────────┐
+│           SPATIAL ENCODER               │
+│                                         │
+│  Linear(520 → 256) + LayerNorm + ReLU  │
+│  Linear(256 → 256) + LayerNorm + ReLU  │
+│                                         │
+│  OUTPUT: [8 × 256]                      │
+└────────────────────┬────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────┐
+│         TEMPORAL ENCODER (LSTM)         │
+│                                         │
+│  LSTM(input=256, hidden=512, layers=2)  │
+│  → Capture les patterns temporels       │
+│  → Séquences d'actions, momentum        │
+│                                         │
+│  OUTPUT: h_t [512]                      │
+└────────────────────┬────────────────────┘
+                     │
+                     ▼
+┌─────────────────────────────────────────┐
+│       OPPONENT MODEL ENCODER            │
+│                                         │
+│  Linear(opponent_features → 128)        │
+│  → Profil adversaire compact            │
+│                                         │
+│  OUTPUT: opp_embed [128]                │
+└────────────────────┬────────────────────┘
+                     │
+              [Concat h_t + opp_embed]
+                     │ [640]
+                     ▼
+┌─────────────────────────────────────────┐
+│            POLICY HEAD (Actor)          │
+│                                         │
+│  Linear(640 → 256) + ReLU              │
+│  Linear(256 → 128) + ReLU              │
+│  Linear(128 → N_ACTIONS)               │
+│  → Softmax → Action probabilities      │
+│                                         │
+│  OUTPUT: π(a|s) [N_ACTIONS]            │
+└─────────────────────────────────────────┘
+         │
+         ├──────────────────────────────────
+         │                                 │
+         ▼                                 ▼
+┌─────────────────┐             ┌──────────────────┐
+│   VALUE HEAD    │             │  MACRO HEAD      │
+│   (Critic PPO)  │             │  (actions tech.) │
+│                 │             │                  │
+│  Linear(640→1)  │             │ Linear(640→20)   │
+│  → V(s)         │             │ → Macro probs    │
+└─────────────────┘             └──────────────────┘
+```
+
+```python
+# network.py
+
+import torch
+import torch.nn as nn
+
+class MeleeAgent(nn.Module):
+    def __init__(self, obs_dim=520, action_dim=50, hist_len=8):
+        super().__init__()
+        
+        # Encodeur spatial par frame
+        self.spatial_encoder = nn.Sequential(
+            nn.Linear(obs_dim, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+            nn.Linear(256, 256),
+            nn.LayerNorm(256),
+            nn.ReLU(),
+        )
+        
+        # Encodeur temporel
+        self.temporal_lstm = nn.LSTM(
+            input_size=256,
+            hidden_size=512,
+            num_layers=2,
+            batch_first=True,
+            dropout=0.1
+        )
+        
+        # Encodeur du profil adversaire
+        self.opponent_encoder = nn.Sequential(
+            nn.Linear(128, 128),  # profil condensé
+            nn.ReLU(),
+        )
+        
+        # Têtes de sortie
+        shared_dim = 512 + 128  # = 640
+        self.policy_head = nn.Sequential(
+            nn.Linear(shared_dim, 256), nn.ReLU(),
+            nn.Linear(256, 128), nn.ReLU(),
+            nn.Linear(128, action_dim)
+        )
+        self.value_head = nn.Linear(shared_dim, 1)
+        
+        # LSTM hidden state (pour la continuité en jeu)
+        self.hidden = None
+    
+    def forward(self, obs_seq, opp_profile, hidden=None):
+        B, T, D = obs_seq.shape  # [Batch, Time, Dims]
+        
+        # Encodage spatial
+        spatial = self.spatial_encoder(
+            obs_seq.view(B * T, D)
+        ).view(B, T, 256)
+        
+        # Encodage temporel
+        if hidden is None:
+            hidden = self._init_hidden(B)
+        temporal_out, new_hidden = self.temporal_lstm(spatial, hidden)
+        h_t = temporal_out[:, -1, :]  # dernier état hidden
+        
+        # Encodage adversaire
+        opp_embed = self.opponent_encoder(opp_profile)
+        
+        # Fusion
+        fused = torch.cat([h_t, opp_embed], dim=-1)
+        
+        # Sorties
+        logits = self.policy_head(fused)
+        value = self.value_head(fused)
+        
+        return logits, value, new_hidden
+    
+    def _init_hidden(self, batch_size):
+        return (torch.zeros(2, batch_size, 512),
+                torch.zeros(2, batch_size, 512))
+
+
+class GAILDiscriminator(nn.Module):
+    """
+    Discriminateur GAIL : distingue comportement expert vs agent.
+    Fournit des récompenses implicites basées sur la similarité
+    avec le style de jeu humain.
+    """
+    def __init__(self, obs_dim=520, action_dim=50):
+        super().__init__()
+        self.network = nn.Sequential(
+            nn.Linear(obs_dim + action_dim, 256), nn.Tanh(),
+            nn.Linear(256, 256), nn.Tanh(),
+            nn.Linear(256, 1), nn.Sigmoid()
+        )
+    
+    def forward(self, obs, action_onehot):
+        x = torch.cat([obs, action_onehot], dim=-1)
+        return self.network(x)  # P(expert | obs, action)
+    
+    def gail_reward(self, obs, action_onehot) -> torch.Tensor:
+        """Récompense GAIL : log D(s,a) — encourage imitation."""
+        D = self.forward(obs, action_onehot)
+        return -torch.log(1 - D + 1e-8)
+```
+
+### 3.3 Intégration des Données du MODE 3
+
+```
+FLUX MODE 3 → PHASE 1
+═════════════════════
+
+Match H vs H en cours
+      │
+      │ (libmelee hook temps réel)
+      ▼
+Extraction GameState @ 60 FPS
+      │
+      ▼
+Analyse Pattern Detector
+  ├── Détection L-cancels manqués
+  ├── Tendances DI adversaires
+  ├── Fréquence d'approche par direction
+  ├── Options préférées en ledge
+  └── Réflexes de shield
+      │
+      ▼
+Annotation automatique → Base de données replay
+      │
+      ▼
+Fine-tuning BC model sur nouvelles données (nightly batch)
+```
+
+---
+
+## 4. Phase 2 — Apprentissage par Renforcement
+
+### 4.1 Fonction de Récompense Dense
+
+```python
+# reward_function.py
+
+class MeleeRewardFunction:
+    """
+    Récompense multi-composante pour éviter le reward hacking.
+    Chaque composante est normalisée et pondérée.
+    """
+    
+    WEIGHTS = {
+        # Objectifs primaires
+        "stock_diff":           +10.0,   # prendre un stock adversaire
+        "stock_lost":           -10.0,   # perdre un stock
+        "damage_dealt":         +0.03,   # dégâts infligés (par %)
+        "damage_taken":         -0.04,   # dégâts reçus
+        
+        # Neutral game (contrôle de l'espace)
+        "stage_control":        +0.01,   # occuper le centre du stage
+        "approach_success":     +0.5,    # punish réussi après approach
+        "whiff_punish":         +1.0,    # punir un coup manqué adverse
+        
+        # Techniques avancées
+        "l_cancel_success":     +0.2,    # L-cancel réussi
+        "l_cancel_missed":      -0.3,    # L-cancel manqué
+        "edgeguard_success":    +2.0,    # edgeguard converti en mort
+        "tech_chase_hit":       +0.8,    # toucher après tech chase
+        "combo_extension":      +0.4,    # continuer un combo (>2 hits)
+        
+        # Survie & Positionnel
+        "offstage_danger":      -0.05,   # pénalité si trop souvent offstage
+        "survival_bonus":       +0.01,   # bonus par frame survivée à > 100%
+        
+        # Anti-reward-hacking
+        "stalling_penalty":     -0.5,    # pénalité si même position > 5s
+        "repetition_penalty":   -0.3,    # même action > 8 fois de suite
+        "camping_penalty":      -0.2,    # toujours en bord de stage
+    }
+    
+    def __init__(self):
+        self.action_history = deque(maxlen=30)
+        self.position_history = deque(maxlen=300)  # 5 secondes
+        self.last_damage = {AGENT: 0, OPPONENT: 0}
+    
+    def compute(self, prev_gs, curr_gs, action) -> float:
+        reward = 0.0
+        
+        # === Stocks ===
+        stock_delta = (
+            curr_gs.players[OPP].stock - prev_gs.players[OPP].stock
+        )
+        if stock_delta < 0:
+            reward += self.WEIGHTS["stock_diff"] * abs(stock_delta)
+        
+        agent_stock_delta = (
+            curr_gs.players[AGENT].stock - prev_gs.players[AGENT].stock
+        )
+        if agent_stock_delta < 0:
+            reward += self.WEIGHTS["stock_lost"] * abs(agent_stock_delta)
+        
+        # === Dégâts ===
+        dmg_dealt = max(0,
+            curr_gs.players[OPP].percent - prev_gs.players[OPP].percent
+        )
+        dmg_taken = max(0,
+            curr_gs.players[AGENT].percent - prev_gs.players[AGENT].percent
+        )
+        reward += dmg_dealt * self.WEIGHTS["damage_dealt"]
+        reward += dmg_taken * self.WEIGHTS["damage_taken"]
+        
+        # === Contrôle de stage ===
+        stage_center = 0.0
+        agent_x = curr_gs.players[AGENT].position.x
+        distance_from_center = abs(agent_x - stage_center)
+        reward += max(0, (60 - distance_from_center) / 60) * \
+                  self.WEIGHTS["stage_control"]
+        
+        # === L-cancel Detection ===
+        if self._detect_l_cancel(prev_gs, curr_gs):
+            if self._l_cancel_succeeded(curr_gs):
+                reward += self.WEIGHTS["l_cancel_success"]
+            else:
+                reward += self.WEIGHTS["l_cancel_missed"]
+        
+        # === Anti-stalling ===
+        self.position_history.append(agent_x)
+        if len(self.position_history) == 300:
+            pos_std = np.std(self.position_history)
+            if pos_std < 5.0:  # quasiment immobile
+                reward += self.WEIGHTS["stalling_penalty"]
+        
+        # === Anti-répétition ===
+        self.action_history.append(action)
+        if len(self.action_history) == 8:
+            if len(set(list(self.action_history)[-8:])) == 1:
+                reward += self.WEIGHTS["repetition_penalty"]
+        
+        return reward
+```
+
+### 4.2 Algorithme PPO Adapté à Melee
+
+```python
+# ppo_trainer.py
+
+class MeleePPOTrainer:
+    """
+    PPO avec clip ratio adapté + entropy bonus pour éviter
+    la convergence prématurée vers des stratégies répétitives.
+    """
+    
+    HYPERPARAMS = {
+        "lr":              3e-4,
+        "gamma":           0.99,      # discount futur
+        "gae_lambda":      0.95,      # GAE smoothing
+        "clip_eps":        0.2,       # PPO clip
+        "entropy_coef":    0.02,      # encourage exploration
+        "value_coef":      0.5,
+        "max_grad_norm":   0.5,
+        "n_steps":         2048,      # frames par rollout
+        "n_epochs":        10,        # epochs PPO par rollout
+        "batch_size":      256,
+        "n_envs":          8,         # envs Dolphin parallèles
+    }
+    
+    def update(self, rollout_buffer):
+        for epoch in range(self.HYPERPARAMS["n_epochs"]):
+            for batch in rollout_buffer.get_batches():
+                # Forward pass
+                logits, values, _ = self.agent(
+                    batch.obs, batch.opp_profiles
+                )
+                dist = Categorical(logits=logits)
+                log_probs = dist.log_prob(batch.actions)
+                entropy = dist.entropy()
+                
+                # PPO clipped objective
+                ratio = torch.exp(log_probs - batch.old_log_probs)
+                surr1 = ratio * batch.advantages
+                surr2 = torch.clamp(
+                    ratio, 1 - self.HYPERPARAMS["clip_eps"],
+                           1 + self.HYPERPARAMS["clip_eps"]
+                ) * batch.advantages
+                
+                policy_loss = -torch.min(surr1, surr2).mean()
+                value_loss = F.mse_loss(values.squeeze(), batch.returns)
+                entropy_loss = -entropy.mean()
+                
+                loss = (
+                    policy_loss
+                    + self.HYPERPARAMS["value_coef"] * value_loss
+                    + self.HYPERPARAMS["entropy_coef"] * entropy_loss
+                )
+                
+                self.optimizer.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    self.agent.parameters(),
+                    self.HYPERPARAMS["max_grad_norm"]
+                )
+                self.optimizer.step()
+```
+
+### 4.3 Système ELO Interne (MODE 2 — Self-Play)
+
+```python
+# elo_system.py
+
+class InternalELOSystem:
+    """
+    Système ELO pour tracker la progression en self-play.
+    Chaque checkpoint du modèle a son propre ELO.
+    Empêche l'oubli catastrophique via population de policies.
+    """
+    
+    K_FACTOR = 32
+    INITIAL_ELO = 1000
+    
+    def __init__(self):
+        self.pool: Dict[str, float] = {}  # checkpoint_id → ELO
+        self.current_champion: str = None
+    
+    def update_elo(self, winner_id: str, loser_id: str, 
+                   score_w: float = 1.0):
+        """
+        score_w: 1.0 = victoire, 0.5 = nul, 0.0 = défaite
+        """
+        elo_w = self.pool[winner_id]
+        elo_l = self.pool[loser_id]
+        
+        expected_w = 1 / (1 + 10 ** ((elo_l - elo_w) / 400))
+        
+        self.pool[winner_id] += self.K_FACTOR * (score_w - expected_w)
+        self.pool[loser_id]  += self.K_FACTOR * ((1-score_w) - (1-expected_w))
+    
+    def sample_opponent(self, current_id: str) -> str:
+        """
+        Sélectionne un adversaire pour le self-play.
+        Préférence pour des adversaires légèrement meilleurs (PFSP).
+        """
+        current_elo = self.pool[current_id]
+        weights = {}
+        
+        for cid, elo in self.pool.items():
+            if cid == current_id:
+                continue
+            # Prioritized Fictitious Self-Play (PFSP)
+            difficulty = abs(elo - current_elo)
+            weights[cid] = np.exp(-difficulty / 200)  # favorise niveau similaire
+        
+        total = sum(weights.values())
+        probs = {k: v/total for k, v in weights.items()}
+        return np.random.choice(list(probs.keys()), p=list(probs.values()))
+    
+    def save_checkpoint(self, model, checkpoint_id: str):
+        """Sauvegarde un checkpoint dans le pool ELO."""
+        torch.save(model.state_dict(), f"checkpoints/{checkpoint_id}.pt")
+        self.pool[checkpoint_id] = self.INITIAL_ELO
+        print(f"[ELO] Checkpoint {checkpoint_id} ajouté. Pool size: {len(self.pool)}")
+```
+
+### 4.4 Curriculum d'Entraînement Progressif
+
+```
+CURRICULUM COMPLET
+══════════════════
+
+NIVEAU 0: BC Baseline (Phase 1 terminée)
+  Condition de passage : win rate > 60% vs CPU niveau 1
+
+NIVEAU 1: IA vs IA Basique (Self-Play débutant)
+  ├── Adversaire : clone du modèle BC
+  ├── Focus : éviter les punishes évidents
+  ├── Métriques : taux de survie, dégâts infligés
+  └── Condition de passage : ELO interne > 1200
+
+NIVEAU 2: IA vs IA Avancée (Self-Play intermédiaire)
+  ├── Population de 10 checkpoints, sélection PFSP
+  ├── Focus : neutral game, approach options
+  ├── Récompense : poids edge-guard × 2
+  └── Condition de passage : ELO interne > 1500
+
+NIVEAU 3: IA vs Joueur Humain Débutant
+  ├── Adversaire : humain < 1000 ELO Slippi
+  ├── MODE 1 activé, profil adversaire créé
+  ├── Focus : adapter le timing aux humains (latence réaction)
+  └── Condition de passage : win rate > 75%
+
+NIVEAU 4: IA vs Joueur Humain Intermédiaire
+  ├── Adversaire : humain 1000-1600 ELO Slippi
+  ├── Meta-learning activé (Phase 3)
+  ├── Focus : exploiter les habitudes détectées
+  └── Condition de passage : win rate > 60%
+
+NIVEAU 5: IA vs Joueur Humain Expert
+  ├── Adversaire : humain > 1600 ELO Slippi
+  ├── Profil adversarial complet + adaptation en ligne
+  ├── Focus : contre-adaptation aux ajustements mid-match
+  └── OBJECTIF FINAL : win rate > 50% vs expert
+```
+
+---
+
+## 5. Phase 3 — Meta-Learning & Contre-Adaptation
+
+### 5.1 Architecture du Profil Adversarial
+
+```python
+# opponent_profiler.py
+
+@dataclass
+class AdversarialProfile:
+    """
+    Profil complet d'un joueur humain.
+    Alimenté par MODE 1 (direct) et MODE 3 (observation).
+    """
+    player_id: str
+    
+    # === TENDANCES GÉNÉRALES ===
+    approach_tendency: Dict[str, float] = field(default_factory=lambda: {
+        "aerial_approach": 0.0,    # % d'approches aériennes
+        "dash_approach":   0.0,    # % d'approches en dash
+        "projectile_camp": 0.0,    # % de camping projectile
+        "wait_approach":   0.0,    # % d'attente + punish
+    })
+    
+    # === DEFENSIVE OPTIONS ===
+    defensive_habits: Dict[str, float] = field(default_factory=lambda: {
+        "shield_frequency":     0.0,  # fréquence de shield
+        "spotdodge_frequency":  0.0,  # spotdodge
+        "roll_left_bias":       0.0,  # préférence roll gauche
+        "roll_right_bias":      0.0,
+        "di_tendency":          0.0,  # direction DI préférée
+        "di_consistency":       0.0,  # cohérence du DI
+    })
+    
+    # === PUNISH OPTIONS ===
+    punish_patterns: Dict[str, List[str]] = field(default_factory=lambda: {
+        "after_shield_break": [],   # que fait-il après shield break
+        "after_ground_hit":   [],   # combo routes préférées
+        "edgeguard_options":  [],   # options de guard de bord
+        "ledge_options":      [],   # options depuis le bord
+    })
+    
+    # === TIMING PATTERNS ===
+    timing_data: Dict[str, float] = field(default_factory=lambda: {
+        "avg_reaction_time":    0.0,  # frames de réaction moyenne
+        "tech_consistency":     0.0,  # % de techs réussis
+        "l_cancel_rate":        0.0,  # % de L-cancels réussis
+        "missed_l_cancel_rate": 0.0,  # opportunités manquées
+    })
+    
+    # === HISTORIQUE DE MATCHS ===
+    match_history: List[MatchResult] = field(default_factory=list)
+    total_games: int = 0
+    win_rate_vs_ai: float = 0.0
+    
+    # === EMBEDDING CONDENSÉ (pour le réseau) ===
+    profile_embedding: np.ndarray = field(
+        default_factory=lambda: np.zeros(128)
+    )
+    
+    def update_from_gamestate(self, gs_sequence: List[GameState]):
+        """Met à jour le profil en temps réel depuis une séquence de frames."""
+        # Analyse des patterns...
+        pass
+    
+    def to_tensor(self) -> torch.Tensor:
+        """Convertit en vecteur pour le réseau de neurones."""
+        return torch.tensor(self.profile_embedding, dtype=torch.float32)
+```
+
+### 5.2 Module MAML (Model-Agnostic Meta-Learning)
+
+```python
+# meta_learner.py
+
+class MeleeMAML:
+    """
+    Implémentation MAML pour adaptation rapide à un adversaire spécifique.
+    L'agent apprend à s'adapter en K gradient steps (K=5).
+    """
+    
+    def __init__(self, base_agent: MeleeAgent, inner_lr=1e-3, outer_lr=1e-4):
+        self.base_agent = base_agent
+        self.inner_lr = inner_lr
+        self.outer_lr = outer_lr
+        self.meta_optimizer = torch.optim.Adam(
+            base_agent.parameters(), lr=outer_lr
+        )
+    
+    def inner_update(self, agent: MeleeAgent, 
+                     support_batch: ReplayBatch,
+                     n_steps: int = 5) -> MeleeAgent:
+        """
+        Adaptation rapide à un adversaire.
+        Utilisé au début d'un match pour fine-tuner sur le style adverse.
+        """
+        fast_weights = {k: v.clone() for k, v in agent.named_parameters()}
+        
+        for _ in range(n_steps):
+            logits, values, _ = functional_call(
+                agent, fast_weights,
+                (support_batch.obs, support_batch.opp_profiles)
+            )
+            loss = self._compute_adaptation_loss(
+                logits, values, support_batch
+            )
+            grads = torch.autograd.grad(loss, fast_weights.values())
+            fast_weights = {
+                k: v - self.inner_lr * g
+                for (k, v), g in zip(fast_weights.items(), grads)
+            }
+        
+        return fast_weights
+    
+    def meta_update(self, task_batch: List[AdaptationTask]):
+        """
+        Mise à jour méta sur un batch de tâches (adversaires).
+        Optimise les poids de base pour faciliter l'adaptation future.
+        """
+        meta_loss = 0.0
+        
+        for task in task_batch:
+            # Inner loop : adaptation sur cet adversaire
+            adapted_weights = self.inner_update(
+                self.base_agent, task.support_set
+            )
+            
+            # Outer loop : évaluer sur query set avec poids adaptés
+            logits, values, _ = functional_call(
+                self.base_agent, adapted_weights,
+                (task.query_set.obs, task.query_set.opp_profiles)
+            )
+            task_loss = self._compute_adaptation_loss(
+                logits, values, task.query_set
+            )
+            meta_loss += task_loss
+        
+        meta_loss /= len(task_batch)
+        self.meta_optimizer.zero_grad()
+        meta_loss.backward()
+        self.meta_optimizer.step()
+```
+
+### 5.3 Adaptation en Ligne Mid-Match
+
+```
+ADAPTATION EN TEMPS RÉEL DURANT UN MATCH
+═════════════════════════════════════════
+
+DÉBUT DE MATCH (Stock 1)
+  ├── Charger profil existant du joueur (si connu)
+  ├── Initialiser hypothesis: "style neutre"
+  └── Jouer avec policy de base + profil initial
+
+APRÈS 30 FRAMES D'OBSERVATION
+  ├── Détecter premiers patterns (approche gauche/droite?)
+  ├── Mettre à jour profil_embedding en ligne
+  └── Micro-ajustement: θ' = θ + α·∇L(support_data)
+
+ENTRE CHAQUE STOCK
+  ├── Batch update sur les données du stock précédent
+  ├── Analyser les erreurs faites par l'adversaire
+  ├── Ajuster les poids de récompense (punir ses faiblesses ++)
+  └── Ex: si DI toujours vers l'intérieur → privilégier throw vers bords
+
+MI-MATCH ADAPTATION (Stock 2-3)
+  ├── L'adversaire s'adapte → détecter changement de style
+  ├── Counter-adaptation: si l'humain cesse son approche aérienne
+  │   → changer la couverture défensive
+  └── MAML inner update: 5 gradient steps sur données récentes
+
+FIN DE MATCH
+  ├── Sauvegarder profil mis à jour en base de données
+  ├── Annoter patterns clés observés
+  └── Planifier stratégie pour le prochain match
+```
+
+---
+
+## 6. Les 4 Modes de Jeu
+
+### 6.1 Mode 1 — Humain VS IA
+
+```python
+# mode1_human_vs_ai.py
+
+class Mode1HumanVsAI:
+    def __init__(self, agent: MeleeAgent, db: PlayerProfileDB):
+        self.agent = agent
+        self.profiler = RealTimeProfiler()
+        self.db = db
+        self.meta_adapter = MeleeMAML(agent)
+    
+    def run_match(self, human_port: int, ai_port: int, player_id: str):
+        # Charger profil existant
+        profile = self.db.get_or_create(player_id)
+        
+        # Adapter l'agent à ce joueur spécifique
+        if profile.total_games > 0:
+            adapted_weights = self.meta_adapter.inner_update(
+                self.agent,
+                support_batch=profile.recent_games_batch(),
+                n_steps=5
+            )
+        
+        # Loop de jeu
+        for gamestate in self.dolphin.stream_gamestates():
+            obs = extract_observation(gamestate, ai_port)
+            
+            # Mise à jour profil en temps réel
+            profile.update_from_gamestate([gamestate])
+            opp_embed = profile.to_tensor()
+            
+            # Action de l'agent
+            logits, _, hidden = self.agent(
+                obs_buffer, opp_embed, hidden
+            )
+            action = sample_action(logits)
+            
+            # Envoyer l'action à Dolphin
+            send_controller_input(action, ai_port)
+        
+        # Sauvegarder profil mis à jour
+        self.db.update(player_id, profile)
+```
+
+### 6.2 Mode 2 — IA VS IA (Self-Play)
+
+```python
+# mode2_ai_vs_ai.py
+
+class Mode2AIvsAI:
+    def __init__(self, elo_system: InternalELOSystem):
+        self.elo = elo_system
+        self.checkpoint_pool = []
+    
+    def run_selfplay_session(self, n_games: int = 1000):
+        current_id = "current"
+        
+        for game_idx in range(n_games):
+            # Sélectionner adversaire via PFSP
+            opponent_id = self.elo.sample_opponent(current_id)
+            
+            # Charger les deux agents
+            current_agent = load_agent(current_id)
+            opponent_agent = load_agent(opponent_id)
+            
+            # Jouer le match
+            result = self.play_match(current_agent, opponent_agent)
+            
+            # Mettre à jour ELO
+            if result.winner == "current":
+                self.elo.update_elo(current_id, opponent_id)
+            else:
+                self.elo.update_elo(opponent_id, current_id)
+            
+            # Sauvegarder checkpoint tous les 100 jeux
+            if game_idx % 100 == 0:
+                ckpt_id = f"checkpoint_{game_idx}"
+                self.elo.save_checkpoint(current_agent, ckpt_id)
+                print(f"[ELO] Current: {self.elo.pool[current_id]:.0f}")
+            
+            # Entraîner sur les données collectées
+            if game_idx % 50 == 0:
+                self.train_on_replay_buffer()
+```
+
+### 6.3 Mode 3 — Humain VS Humain (IA Observatrice)
+
+```python
+# mode3_observer.py
+
+class Mode3HumanObserver:
+    """
+    IA invisible qui observe et collecte des données.
+    N'envoie aucun input controller — lecture seule.
+    """
+    
+    def __init__(self, db: PlayerProfileDB):
+        self.db = db
+        self.pattern_detector = PatternDetector()
+        self.replay_collector = ReplayCollector()
+    
+    def observe_match(self, player1_port: int, player2_port: int,
+                      player1_id: str, player2_id: str):
+        profile1 = self.db.get_or_create(player1_id)
+        profile2 = self.db.get_or_create(player2_id)
+        
+        frame_buffer = []
+        
+        for gamestate in self.dolphin.stream_gamestates():
+            frame_buffer.append(gamestate)
+            
+            # Analyse en temps réel (fenêtre glissante 60 frames)
+            if len(frame_buffer) >= 60:
+                window = frame_buffer[-60:]
+                
+                # Détection patterns joueur 1
+                p1_patterns = self.pattern_detector.analyze(
+                    window, player1_port
+                )
+                profile1.update_patterns(p1_patterns)
+                
+                # Détection patterns joueur 2
+                p2_patterns = self.pattern_detector.analyze(
+                    window, player2_port
+                )
+                profile2.update_patterns(p2_patterns)
+                
+                # Collecter données d'imitation (BC data)
+                if p1_patterns.skill_score > 0.7:  # joueur de qualité
+                    self.replay_collector.add(window, player1_port)
+        
+        # Fin du match : sauvegarder et afficher résumé
+        self.db.update(player1_id, profile1)
+        self.db.update(player2_id, profile2)
+        
+        print(f"[MODE 3] Profils mis à jour: {player1_id}, {player2_id}")
+        print(f"  → {player1_id}: {len(frame_buffer)//60}s d'observation")
+
+
+class PatternDetector:
+    def analyze(self, frames: List[GameState], port: int) -> PatternResult:
+        """
+        Extrait automatiquement les patterns depuis une fenêtre de frames.
+        """
+        result = PatternResult()
+        player_states = [f.players[port] for f in frames]
+        
+        # L-cancel rate
+        aerial_frames = [s for s in player_states if s.is_aerial]
+        landing_frames = [s for s in player_states if s.just_landed]
+        result.l_cancel_rate = self._compute_l_cancel_rate(
+            aerial_frames, landing_frames
+        )
+        
+        # Approche direction bias
+        approach_dirs = [
+            s.position.x - frames[0].players[port].position.x
+            for s in player_states if s.approaching
+        ]
+        result.approach_left_bias = sum(1 for d in approach_dirs if d < 0) / \
+                                    max(len(approach_dirs), 1)
+        
+        # DI tendency
+        result.di_tendency = self._analyze_di(player_states)
+        
+        # Skill score global
+        result.skill_score = (
+            result.l_cancel_rate * 0.4 +
+            result.tech_rate * 0.3 +
+            result.combo_efficiency * 0.3
+        )
+        
+        return result
+```
+
+### 6.4 Mode 4 — Entraînement Mixte
+
+```python
+# mode4_mixed.py
+
+class Mode4MixedTraining:
+    """
+    Curriculum adaptatif qui alterne self-play et matchs contre humains.
+    Détecte les lacunes et ajuste le curriculum automatiquement.
+    """
+    
+    LACUNE_THRESHOLDS = {
+        "edgeguard":      0.4,   # si taux < 40% → focus edgeguard
+        "tech_chase":     0.5,
+        "neutral_game":   0.55,
+        "anti_projectile": 0.5,
+    }
+    
+    def run_adaptive_curriculum(self):
+        while True:
+            # Évaluer les lacunes sur les derniers matchs
+            weakness_report = self.evaluate_weaknesses()
+            
+            # Choisir le prochain type d'entraînement
+            if weakness_report.worst_category == "edgeguard":
+                # Self-play focalisé edge scenarios
+                self.run_mode2_focused(scenario="edgeguard_training")
+                
+            elif weakness_report.worst_category == "neutral_game":
+                # Match contre humain intermédiaire (meilleur signal)
+                self.run_mode1_vs_human(target_elo_range=(1200, 1500))
+                
+            else:
+                # Alterner 70% self-play / 30% vs humain
+                for _ in range(7):
+                    self.run_mode2_standard()
+                self.run_mode1_vs_human()
+            
+            # Rapport de progression
+            self.log_curriculum_step(weakness_report)
+    
+    def evaluate_weaknesses(self) -> WeaknessReport:
+        recent = self.db.get_recent_matches(n=100)
+        return WeaknessReport(
+            edgeguard=np.mean([m.edgeguard_rate for m in recent]),
+            tech_chase=np.mean([m.tech_chase_rate for m in recent]),
+            neutral_game=np.mean([m.neutral_win_rate for m in recent]),
+            anti_projectile=np.mean([m.anti_proj_rate for m in recent]),
+        )
+```
+
+---
+
+## 7. Gestionnaire de Sessions Temps Réel
+
+### 7.1 Détection Automatique du Mode
+
+```python
+# session_manager.py
+
+class SessionManager:
+    """
+    Détecte automatiquement le mode de jeu en fonction
+    des manettes connectées et des préférences utilisateur.
+    """
+    
+    def detect_mode(self, dolphin_instance) -> GameMode:
+        controllers = dolphin_instance.get_connected_controllers()
+        human_ports = [p for p in controllers if p.is_human]
+        ai_ports = [p for p in controllers if p.is_ai]
+        
+        n_humans = len(human_ports)
+        n_ai = len(ai_ports)
+        
+        # Détection automatique
+        if n_humans == 1 and n_ai == 1:
+            return GameMode.HUMAN_VS_AI        # MODE 1
+        elif n_humans == 0 and n_ai == 2:
+            return GameMode.AI_VS_AI           # MODE 2
+        elif n_humans == 2 and n_ai == 0:
+            return GameMode.HUMAN_VS_HUMAN_OBS # MODE 3
+        elif n_humans == 1 and n_ai == 0:
+            # Décision : entraîner l'IA ou observer ?
+            return GameMode.MIXED_TRAINING     # MODE 4
+        
+        raise ValueError(f"Configuration inconnue: {n_humans}H / {n_ai}AI")
+    
+    def switch_mode(self, new_mode: GameMode):
+        """Changement de mode sans redémarrage — hot swap."""
+        self.current_runner.pause()
+        self.current_runner = self.mode_runners[new_mode]
+        self.current_runner.resume()
+        print(f"[SESSION] Mode changé → {new_mode.name}")
+    
+    def run(self):
+        """Loop principale de gestion de session."""
+        while True:
+            detected_mode = self.detect_mode(self.dolphin)
+            
+            if detected_mode != self.current_mode:
+                print(f"[SESSION] Changement détecté: {self.current_mode} → {detected_mode}")
+                self.switch_mode(detected_mode)
+                self.current_mode = detected_mode
+            
+            self.current_runner.step()
+            time.sleep(1/60)  # 60 FPS
+
+
+class ModeRunner:
+    """Interface commune pour tous les modes."""
+    def pause(self): ...
+    def resume(self): ...
+    def step(self): ...
+```
+
+### 7.2 Interface de Sélection Manuelle
+
+```
+INTERFACE CLI / SIMPLE UI
+══════════════════════════
+
+$ python main.py
+
+╔══════════════════════════════════════════╗
+║       MELEE AI SYSTEM v1.0               ║
+╠══════════════════════════════════════════╣
+║  Manettes détectées: Port 1 (Humain)     ║
+║                      Port 2 (IA)         ║
+╠══════════════════════════════════════════╣
+║  Mode détecté automatiquement: MODE 1    ║
+║                                          ║
+║  [1] MODE 1 — Humain vs IA               ║
+║  [2] MODE 2 — IA vs IA (Self-Play)       ║
+║  [3] MODE 3 — H vs H (Observateur)       ║
+║  [4] MODE 4 — Entraînement Mixte         ║
+║  [A] AUTO (détection automatique)        ║
+║                                          ║
+║  Joueur: [entrez votre ID ou nom]        ║
+╚══════════════════════════════════════════╝
+
+> Sélection: _
+```
+
+---
+
+## 8. Base de Données des Profils Joueurs
+
+### 8.1 Schéma SQLite
+
+```sql
+-- player_profiles.sql
+
+-- Table principale des joueurs
+CREATE TABLE players (
+    id              TEXT PRIMARY KEY,    -- slippi_tag ou nom custom
+    display_name    TEXT,
+    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at      DATETIME,
+    total_games     INTEGER DEFAULT 0,
+    games_vs_ai     INTEGER DEFAULT 0,
+    games_observed  INTEGER DEFAULT 0,
+    win_rate_vs_ai  REAL DEFAULT 0.0,
+    slippi_elo      INTEGER,
+    primary_char    TEXT                 -- personnage principal
+);
+
+-- Statistiques comportementales
+CREATE TABLE behavioral_stats (
+    player_id       TEXT REFERENCES players(id),
+    stat_date       DATETIME,
+    
+    -- Approach patterns
+    aerial_approach_rate    REAL,
+    dash_approach_rate      REAL,
+    projectile_camp_rate    REAL,
+    
+    -- Défense
+    shield_frequency        REAL,
+    spotdodge_frequency     REAL,
+    roll_left_bias          REAL,
+    roll_right_bias         REAL,
+    di_direction_avg        REAL,        -- -1.0 à 1.0
+    di_consistency          REAL,        -- variance DI
+    
+    -- Technique
+    l_cancel_rate           REAL,
+    tech_rate               REAL,
+    wavedash_frequency      REAL,
+    
+    -- Timing
+    avg_reaction_frames     REAL,
+    combo_break_rate        REAL,
+    
+    PRIMARY KEY (player_id, stat_date)
+);
+
+-- Embeddings profils (pour le réseau de neurones)
+CREATE TABLE profile_embeddings (
+    player_id       TEXT REFERENCES players(id),
+    embedding_date  DATETIME,
+    embedding_blob  BLOB,                -- np.ndarray sérialisé (128 dims)
+    model_version   TEXT,
+    PRIMARY KEY (player_id, embedding_date)
+);
+
+-- Historique des matchs
+CREATE TABLE match_history (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    player1_id      TEXT REFERENCES players(id),
+    player2_id      TEXT,                -- peut être "AI_v{version}"
+    match_date      DATETIME,
+    mode            INTEGER,             -- 1, 2, 3, ou 4
+    winner          TEXT,
+    player1_stocks  INTEGER,
+    player2_stocks  INTEGER,
+    player1_final_pct REAL,
+    player2_final_pct REAL,
+    duration_frames INTEGER,
+    stage           TEXT,
+    
+    -- Métriques détaillées
+    p1_edgeguard_rate   REAL,
+    p1_tech_chase_rate  REAL,
+    p1_l_cancel_rate    REAL,
+    p1_neutral_win_rate REAL
+);
+
+-- Patterns spécifiques détectés
+CREATE TABLE detected_patterns (
+    player_id       TEXT REFERENCES players(id),
+    pattern_type    TEXT,                -- ex: "ledge_option", "punish_route"
+    pattern_data    JSON,                -- données structurées du pattern
+    confidence      REAL,               -- [0, 1]
+    occurrence_count INTEGER,
+    last_seen       DATETIME,
+    PRIMARY KEY (player_id, pattern_type)
+);
+
+-- Index pour requêtes rapides
+CREATE INDEX idx_match_player1 ON match_history(player1_id);
+CREATE INDEX idx_match_player2 ON match_history(player2_id);
+CREATE INDEX idx_patterns_player ON detected_patterns(player_id);
+```
+
+### 8.2 Interface Python de la Base de Données
+
+```python
+# player_profile_db.py
+
+class PlayerProfileDB:
+    def __init__(self, db_path: str = "profiles.db"):
+        self.conn = sqlite3.connect(db_path)
+        self.conn.row_factory = sqlite3.Row
+        self._init_tables()
+    
+    def get_or_create(self, player_id: str) -> AdversarialProfile:
+        row = self.conn.execute(
+            "SELECT * FROM players WHERE id = ?", (player_id,)
+        ).fetchone()
+        
+        if not row:
+            self.conn.execute(
+                "INSERT INTO players (id, display_name) VALUES (?, ?)",
+                (player_id, player_id)
+            )
+            return AdversarialProfile(player_id=player_id)
+        
+        profile = AdversarialProfile(player_id=player_id)
+        
+        # Charger l'embedding le plus récent
+        emb_row = self.conn.execute("""
+            SELECT embedding_blob FROM profile_embeddings
+            WHERE player_id = ? ORDER BY embedding_date DESC LIMIT 1
+        """, (player_id,)).fetchone()
+        
+        if emb_row:
+            profile.profile_embedding = np.frombuffer(
+                emb_row["embedding_blob"], dtype=np.float32
+            )
+        
+        # Charger les patterns détectés
+        patterns = self.conn.execute("""
+            SELECT pattern_type, pattern_data, confidence
+            FROM detected_patterns WHERE player_id = ?
+        """, (player_id,)).fetchall()
+        
+        for p in patterns:
+            profile.load_pattern(p["pattern_type"], 
+                               json.loads(p["pattern_data"]))
+        
+        return profile
+    
+    def update(self, player_id: str, profile: AdversarialProfile):
+        """Sauvegarde le profil mis à jour."""
+        now = datetime.now()
+        
+        # Mettre à jour l'embedding
+        self.conn.execute("""
+            INSERT OR REPLACE INTO profile_embeddings 
+            (player_id, embedding_date, embedding_blob, model_version)
+            VALUES (?, ?, ?, ?)
+        """, (player_id, now, 
+              profile.profile_embedding.tobytes(), 
+              MODEL_VERSION))
+        
+        # Mettre à jour les stats
+        stats = profile.to_behavioral_stats()
+        self.conn.execute("""
+            INSERT INTO behavioral_stats VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (player_id, now, *stats))
+        
+        self.conn.commit()
+```
+
+---
+
+## 9. Pipeline d'Entraînement Complet
+
+```
+PIPELINE GLOBAL — TIMELINE D'ENTRAÎNEMENT
+══════════════════════════════════════════
+
+SEMAINE 1-2: COLLECTE DE DONNÉES
+  ├── Télécharger 500K+ replays Slippi (ELO > 1400, Fox/Falco)
+  ├── Parser avec libmelee → dataset BC
+  └── Lancer MODE 3 pendant sessions de jeu locales
+
+SEMAINE 2-3: PHASE 1 — BEHAVIORAL CLONING
+  ├── Entraîner réseau BC sur dataset complet
+  │   → 100 epochs, batch=256, lr=3e-4
+  ├── Valider : win rate > 60% vs CPU niveau 1-2
+  └── Ajouter GAIL discriminator, fine-tuner 20 epochs
+
+SEMAINE 3-6: PHASE 2 — PPO SELF-PLAY (MODE 2)
+  ├── 8 instances Dolphin parallèles
+  ├── Checkpoint pool ELO initialisé avec modèle BC
+  ├── 20,000 parties de self-play (≈ 2 semaines)
+  ├── Curriculum: niveau 1 → 2 → 3
+  └── ELO interne cible: > 1600
+
+SEMAINE 6-8: PHASE 2 SUITE — VS HUMAINS (MODES 1 & 4)
+  ├── Playtests vs joueurs débutants (10-20 parties/jour)
+  ├── Profils créés, données enrichissent base de données
+  ├── Fine-tuning PPO sur données mixtes (self-play + humain)
+  └── Win rate cible vs intermédiaire: > 55%
+
+SEMAINE 8-12: PHASE 3 — META-LEARNING
+  ├── Entraîner MAML sur pool de profils adversaires
+  │   → 50+ joueurs différents observés
+  ├── Test adaptation rapide: K=5 inner steps
+  ├── Validation: win rate en hausse après stock 1 vs stock 3
+  └── Objectif final: >50% win rate vs joueur avancé
+
+MAINTENANCE CONTINUE:
+  ├── Nightly: re-train BC sur nouveaux replays collectés
+  ├── Weekly: MAML update sur nouveaux profils
+  └── Monthly: nouveau checkpoint dans pool ELO
+```
+
+### 9.1 Commandes de Lancement
+
+```bash
+# Installation des dépendances
+pip install torch torchvision libmelee slippi-py redis sqlite3
+
+# Télécharger replays Slippi
+python scripts/download_replays.py --min-elo 1400 --char Fox --n 500000
+
+# Prétraiter les données
+python scripts/preprocess_replays.py --input data/raw/ --output data/processed/
+
+# Phase 1 : Behavioral Cloning
+python train_bc.py \
+  --data data/processed/ \
+  --epochs 100 \
+  --batch-size 256 \
+  --save checkpoints/bc_v1.pt
+
+# Phase 1 suite : GAIL fine-tuning
+python train_gail.py \
+  --base-model checkpoints/bc_v1.pt \
+  --epochs 20 \
+  --save checkpoints/gail_v1.pt
+
+# Phase 2 : PPO Self-Play (8 envs parallèles)
+python train_ppo.py \
+  --base-model checkpoints/gail_v1.pt \
+  --n-envs 8 \
+  --n-games 20000 \
+  --elo-pool checkpoints/elo_pool/ \
+  --save checkpoints/ppo_v1.pt
+
+# Phase 3 : MAML
+python train_maml.py \
+  --base-model checkpoints/ppo_v1.pt \
+  --profiles-db profiles.db \
+  --n-tasks 50 \
+  --inner-steps 5 \
+  --save checkpoints/maml_v1.pt
+
+# Lancement du système complet (MODE AUTO)
+python main.py \
+  --model checkpoints/maml_v1.pt \
+  --profiles-db profiles.db \
+  --dolphin-path "/path/to/dolphin" \
+  --mode auto
+```
+
+---
+
+## 10. Références de Recherche
+
+### 10.1 Articles Fondamentaux
+
+| Domaine | Article | Lien |
+|---------|---------|------|
+| **GAIL** | Ho & Ermon, "Generative Adversarial Imitation Learning" (NIPS 2016) | [arxiv.org/abs/1606.03476](https://arxiv.org/abs/1606.03476) |
+| **PPO** | Schulman et al., "Proximal Policy Optimization Algorithms" (2017) | [arxiv.org/abs/1707.06347](https://arxiv.org/abs/1707.06347) |
+| **MAML** | Finn et al., "Model-Agnostic Meta-Learning" (ICML 2017) | [arxiv.org/abs/1703.03400](https://arxiv.org/abs/1703.03400) |
+| **MuZero** | Schrittwieser et al., "Mastering Atari, Go, Chess without rules" (Nature 2020) | [arxiv.org/abs/1911.08265](https://arxiv.org/abs/1911.08265) |
+| **AlphaStar** | Vinyals et al., "Grandmaster level in StarCraft II" (Nature 2019) | [nature.com/articles/s41586-019-1724-z](https://www.nature.com/articles/s41586-019-1724-z) |
+| **OpenAI Five** | OpenAI, "Dota 2 with Large Scale Deep Reinforcement Learning" (2019) | [arxiv.org/abs/1912.06680](https://arxiv.org/abs/1912.06680) |
+| **PFSP** | Vinyals et al., "Fictitious Self-Play" (AlphaStar supplement) | [science.sciencemag.org/content/suppl/2019/10/23](https://www.science.org/doi/10.1126/science.aar6404) |
+
+### 10.2 Travaux Spécifiques à Melee
+
+| Projet | Description | Ressource |
+|--------|-------------|-----------|
+| **Phillip** | Agent RL pour SSBM (Fox, 1v1) — référence principale | [github.com/vladfi1/phillip](https://github.com/vladfi1/phillip) |
+| **libmelee** | Bibliothèque Python pour interfacer avec Dolphin | [github.com/altf4/libmelee](https://github.com/altf4/libmelee) |
+| **Slippi** | Replay system officiel + API en ligne | [slippi.gg](https://slippi.gg) |
+| **SmashBot** | Premier bot compétitif SSBM | [github.com/altf4/SmashBot](https://github.com/altf4/SmashBot) |
+| **SSBM-RL** | Travaux de recherche académique sur SSBM | [arxiv.org/abs/2110.07181](https://arxiv.org/abs/2110.07181) |
+
+### 10.3 Travaux sur le Meta-Learning Adaptatif
+
+| Article | Pertinence |
+|---------|-----------|
+| Zintgraf et al., "Fast Context Adaptation via Meta-Learning" (ICML 2019) | Adaptation rapide mid-match |
+| Rakelly et al., "Efficient Off-Policy Meta-Reinforcement Learning" (ICML 2019) | PEARL : encodeur de contexte adversaire |
+| Duan et al., "RL²: Fast Reinforcement Learning via Slow Reinforcement Learning" | Meta-RL via LSTM (alternative à MAML) |
+
+### 10.4 Ressources Communautaires Melee
+
+| Ressource | Utilité |
+|-----------|---------|
+| [MIOM Melee Stats](https://stats.ssbmrank.com) | Données statistiques de tournois |
+| [Sheik Melee Guide](https://www.youtube.com/c/Tafokints) | Frame data et mécaniques avancées |
+| [Frame Data Melee](https://meleeframedata.com) | Base de données frame data officieuse |
+| [Beyond the Summit VODs](https://www.youtube.com/@BeyondTheSummitTV) | Source de replays de haute qualité |
+| [r/SSBM Wiki](https://www.ssbwiki.com/Super_Smash_Bros._Melee) | Mécaniques techniques de référence |
+
+---
+
+## Appendice : Configurations Hardware Recommandées
+
+```
+CONFIGURATION MINIMALE (entraînement lent)
+  CPU : Intel i7-9700 / AMD Ryzen 7 3700X
+  GPU : NVIDIA RTX 3070 (8GB VRAM)
+  RAM : 32 GB DDR4
+  SSD : 1 TB NVMe (replays + checkpoints)
+  → Temps estimé : 6-8 semaines pour pipeline complet
+
+CONFIGURATION RECOMMANDÉE
+  CPU : AMD Ryzen 9 5950X (16 cores — 8 envs Dolphin parallèles)
+  GPU : NVIDIA RTX 4090 (24GB VRAM)
+  RAM : 64 GB DDR5
+  SSD : 2 TB NVMe
+  → Temps estimé : 2-3 semaines
+
+CONFIGURATION CLOUD (AWS/GCP)
+  Instance : p3.8xlarge (4× V100) ou A100
+  Storage : S3 pour replays, EFS pour checkpoints
+  → Coût estimé : ~$200-500 pour pipeline complet
+```
+
+---
+
+*Architecture conçue pour Super Smash Bros. Melee — Personnage cible : Fox McCloud*  
+*Stack : Python 3.11+ · PyTorch 2.x · libmelee · Dolphin Emulator + Slippi*  
+*Dernière mise à jour : Juin 2026*
